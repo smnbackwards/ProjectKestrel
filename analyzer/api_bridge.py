@@ -335,7 +335,7 @@ def _auth_jwt_sub_unverified(token: str) -> str | None:
 
 # Metadata writing utilities
 try:
-    from metadata_writer import write_xmp_metadata as _write_xmp_metadata
+    from metadata_writer import write_xmp_metadata as _write_xmp_metadata, read_lightroom_flags as _read_flags
 except ImportError:
     _write_xmp_metadata = None  # type: ignore[assignment]
 
@@ -7287,6 +7287,14 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             error(f'[API] move_rejects_to_folder error: {e}')
             return {'success': False, 'error': str(e)}
 
+    def read_lightroom_flags(self, root_path: str, filenames):
+        if _write_xmp_metadata is None or not isinstance(filenames, list):
+            return {'success': False, 'error': 'Cannot read photo metadata'}
+        root, err = self._validate_root_dir(root_path, context='read_lightroom_flags', require_exists=True)
+        if err:
+            return {'success': False, 'error': err}
+        return _read_flags(root, filenames)
+
     def write_xmp_metadata(
         self,
         root_path: str,
@@ -7298,22 +7306,11 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
         species_hierarchy: str = 'separate',
         species_top_level: str | None = 'Birds',
         species_language: str = '',  # bird-name language code for species keywords; '' = English
+        merge_external: bool = False,
     ):
-        """Write XMP sidecar files for each image, embedding star rating and culling label.
+        """Write selected XMP fields to sidecars and optionally embed them in JPEGs.
 
-        ``fields`` is an optional dict selecting which sections to write
-        (``rating``, ``label``, ``species``, ``family``, ``quality``, ``favorite``).
-        Omitting it writes everything, preserving legacy behaviour.
-
-        ``embed_jpeg`` (default False) additionally embeds the same XMP fields
-        directly into each JPEG original's own XMP segment, in place. This is
-        what makes Kestrel's ratings/labels visible to Adobe Lightroom, which
-        ignores .xmp sidecars for JPEGs. It modifies the original JPEG files
-        (pixel data untouched); non-JPEG files are unaffected.
-
-        ``species_hierarchy`` (``'separate'`` default, or ``'family'``) and
-        ``species_top_level`` (default ``'Birds'``; blank for none) control
-        whether species/family keywords are grouped under one Lightroom tree.
+        Merge mode preserves other editor metadata in existing sidecars.
         """
         if _write_xmp_metadata is None:
             return {'success': False, 'error': 'metadata_writer module not available'}
@@ -7330,6 +7327,7 @@ class Api(SettingsBridgeMixin, EnhancedGpuBridgeMixin, BirdCatalogBridgeMixin, E
             species_hierarchy=species_hierarchy,
             species_top_level=species_top_level,
             species_language=str(species_language or ''),
+            merge_external=merge_external is True,
         )
 
     def _restore_file_with_sidecars(self, reject_dir: str, root_path: str, filename: str,

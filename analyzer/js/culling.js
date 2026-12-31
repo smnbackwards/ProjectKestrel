@@ -383,6 +383,7 @@
           <ul id="wmConflictList" style="max-height:160px;overflow-y:auto;list-style:none;padding:0;margin:0 0 16px;font-size:12px;color:#7a90b8;border:1px solid #222e45;border-radius:6px;"></ul>
           <div style="display:flex;gap:8px;justify-content:flex-end;">
             <button id="wmSkip" style="padding:8px 16px;border:1px solid #3a465f;background:#1c2433;color:#e8f0f8;border-radius:6px;cursor:pointer;font-size:13px;">Skip these files</button>
+            <button id="wmMerge" class="primary">${escapeHtml(T('Merge XMP'))}</button>
             <button id="wmOverwrite" style="padding:8px 12px;border:1px solid #7f3f3f;background:#5c2a2a;color:#ffdede;border-radius:6px;cursor:pointer;font-size:13px;">Overwrite Anyway</button>
           </div>
         </div>
@@ -496,6 +497,7 @@
             setStep('write', 'done', T.n(n, '{written} written, {n} conflict', '{written} written, {n} conflicts', { written: res.written }));
             dlg.querySelector('#wmConflictDesc').textContent =
               T.n(n, '{n} existing XMP file appear to have been created by another application (such as Lightroom or darktable). Overwriting them may interfere with metadata managed by that software.', '{n} existing XMP files appear to have been created by another application (such as Lightroom or darktable). Overwriting them may interfere with metadata managed by that software.');
+            dlg.querySelector('#wmConflictDesc').textContent += ' ' + T('Merge XMP updates selected fields while preserving Lightroom flags, captions and develop settings.');
             const conflictList = dlg.querySelector('#wmConflictList');
             res.skipped_conflicts.slice(0, 10).forEach(f => {
               const li = document.createElement('li');
@@ -515,24 +517,30 @@
               showToast(T('Metadata written: {written} written, {n} skipped', { written: res.written, n: n }), 4000);
               closeAndRemove();
             });
-            dlg.querySelector('#wmOverwrite').addEventListener('click', async () => {
+            const retry = async merge => {
+              const conflicts = new Set(res.skipped_conflicts.map(name => name.slice(0, -4)));
+              const pending = payload.filter(row => conflicts.has(row.filename.replace(/\.[^.]+$/, '')));
               showView('wmProgressView');
-              addStep('overwrite', T('Overwriting conflicting XMP files'), 'running');
+              addStep('overwrite', merge ? T('Merging XMP sidecars') : T('Overwriting conflicting XMP files'), 'running');
               try {
                 const res2 = await window.pywebview.api.write_xmp_metadata(
-                  rootPath, payload, true, false, fieldSelection, embedJpeg, speciesHierarchy, speciesTopLevel, speciesLanguage,
+                  rootPath, pending, !merge, false, fieldSelection, embedJpeg, speciesHierarchy, speciesTopLevel, speciesLanguage, merge,
                 );
-                if (!res2.success) {
+                if (res2.errors?.length) {
+                  setStep('overwrite', 'failed', T.n(res2.errors.length, 'Could not write {n} sidecar', 'Could not write {n} sidecars'));
+                } else if (!res2.success) {
                   setStep('overwrite', 'failed', res2.error || T('Unknown error'));
                 } else {
                   setStep('overwrite', 'done', T.n(res2.written, '{n} file written{embedSuffix}', '{n} files written{embedSuffix}', { embedSuffix: embedSuffix(res2) }));
                   showToast(T.n(res2.written, 'Metadata written: {n} file{embedSuffix}', 'Metadata written: {n} files{embedSuffix}', { embedSuffix: embedSuffix(res2) }), 4000);
                 }
               } catch (e) {
-                setStep('overwrite', 'failed', T('Error overwriting'));
+                setStep('overwrite', 'failed', T('Error writing metadata'));
               }
               dlg.querySelector('#wmProgressActions').style.display = 'flex';
-            });
+            };
+            dlg.querySelector('#wmMerge').addEventListener('click', () => retry(true));
+            dlg.querySelector('#wmOverwrite').addEventListener('click', () => retry(false));
           } else {
             setStep('write', 'done', T.n(res.written, '{n} file written{embedSuffix}', '{n} files written{embedSuffix}', { embedSuffix: embedSuffix(res) }));
             showToast(T.n(res.written, 'Metadata written: {n} file{embedSuffix}', 'Metadata written: {n} files{embedSuffix}', { embedSuffix: embedSuffix(res) }), 4000);

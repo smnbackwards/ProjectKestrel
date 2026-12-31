@@ -57,7 +57,7 @@
     savingStep: T('Saving decisions'),
     metaStep: T('Writing photo metadata'),
     moveStep: T('Moving rejects to _KESTREL_Rejects'),
-    metaSkipped: (n) => T.n(n, "{n} photo already had metadata from another app and was skipped. Use Write photo metadata to overwrite it.", "{n} photos already had metadata from another app and were skipped. Use Write photo metadata to overwrite them."),
+    metaSkipped: (n) => T.n(n, "{n} photo already had metadata from another app and was skipped. Choose Merge XMP in Write photo metadata to update it.", "{n} photos already had metadata from another app and were skipped. Choose Merge XMP in Write photo metadata to update them."),
     moveFailed: T('Some rejects could not be moved: {error}'),
     finishFailed: T('Finishing the pass failed: {error}'),
     endedTitle: T('Pass {n} finished'),
@@ -97,6 +97,16 @@
     menuView: T('View, read-only'),
     menuCurrent: T('In progress · {d} of {t} scenes done'),
     menuNone: T('Finished passes appear here.'),
+    importFlags: T('Import Lightroom flags'),
+    flagsHelp: T('Save metadata to files in Lightroom first. Picks and rejects replace decisions in this pass. Unflagged photos stay unchanged.'),
+    readingFlags: T('Reading XMP sidecars…'),
+    flagsSummary: T('Picks {picks} · Rejects {rejects} · Decisions to update {changes} · Unreadable sidecars {skipped}'),
+    applyFlags: T('Apply flags'),
+    flagsApplied: n => T.n(n, 'Updated {n} decision', 'Updated {n} decisions'),
+    flagsFailed: T('Could not read Lightroom flags.'),
+    merge: T('Merge existing XMP sidecars'),
+    mergeHelp: T('When writing metadata, keep Lightroom flags, captions and develop settings.'),
+    writeErrors: n => T.n(n, 'Could not write {n} sidecar', 'Could not write {n} sidecars'),
     menuHistory: T('Culling history…'),
     viewing: T('<b>Viewing pass {n}</b> · read-only. {where}'),
     viewingMoved: (n) => T.n(n, "Its {n} reject is in _KESTREL_Rejects.", "Its {n} rejects are in _KESTREL_Rejects."),
@@ -393,6 +403,7 @@
         </div>
         <div class="k-row"><div class="k-row-label">${escapeHtml(TEXT.moveRejects)}<span class="k-row-hint">${escapeHtml(TEXT.moveRejectsSub)}</span></div>${sw('move', getSetting('cull_finish_move', true))}</div>
         <div class="k-row"><div class="k-row-label">${escapeHtml(TEXT.writeMeta)}<span class="k-row-hint">${escapeHtml(TEXT.writeMetaSub)}</span></div>${sw('meta', getSetting('cull_finish_metadata', false))}</div>
+        <div class="k-row"><div class="k-row-label">${escapeHtml(TEXT.merge)}<span class="k-row-hint">${escapeHtml(TEXT.mergeHelp)}</span></div>${sw('merge', false)}</div>
         <div class="cmd-passbox">${TEXT.anotherPass.replace('{next}', ses.current + 1).replace('{a}', c.a)}</div>
         <ul class="cmd-steps hidden"></ul>
       </div>
@@ -405,10 +416,14 @@
   }
 
   function openFinish() {
-    openDialog('md', finishHtml(), (act) => {
+    const dialog = openDialog('md', finishHtml(), (act) => {
       if (act === 'close') closeDialog();
       else if (act === 'end' || act === 'next') endPass(act === 'next');
     });
+    const meta = dialog.querySelector('[data-opt="meta"]');
+    const merge = dialog.querySelector('[data-opt="merge"]');
+    merge.disabled = !meta.checked;
+    meta.addEventListener('change', () => { merge.disabled = !meta.checked; });
   }
 
   function rememberOption(key, value) {
@@ -456,6 +471,7 @@
     const ses = st.session;
     const api = window.pywebview.api;
     const doMove = !!dlg?.querySelector('[data-opt="move"]')?.checked;
+    const merge = !!dlg?.querySelector('[data-opt="merge"]')?.checked;
     const doMeta = !!dlg?.querySelector('[data-opt="meta"]')?.checked;
     rememberOption('cull_finish_move', doMove);
     rememberOption('cull_finish_metadata', doMeta);
@@ -481,10 +497,11 @@
         const speciesTopLevel = typeof rawTopLevel === 'string' ? rawTopLevel : 'Birds';
         const speciesLanguage = window.KestrelMetadataSettings?.speciesLanguage?.() || '';
         const res = await api.write_xmp_metadata(
-          st.root, xmpPayload(all), false, false, fields, false, speciesHierarchy, speciesTopLevel, speciesLanguage,
+          st.root, xmpPayload(all), false, false, fields, false, speciesHierarchy, speciesTopLevel, speciesLanguage, merge,
         );
-        setStep(s2, res?.success ? 'done' : 'failed');
-        record.metadata_written = !!res?.success;
+        record.metadata_written = !!res?.success && !res.errors?.length;
+        setStep(s2, record.metadata_written ? 'done' : 'failed');
+        if (res?.errors?.length) showToast(TEXT.writeErrors(res.errors.length), 6000);
         if (res?.skipped_conflicts?.length) showToast(TEXT.metaSkipped(res.skipped_conflicts.length), 6000);
       }
       if (doMove) {
@@ -588,6 +605,50 @@
 
   function closeMenu() { S().el?.querySelector('.cm-passmenu')?.remove(); }
 
+  async function importFlags() {
+    const st = S();
+    if (st.view || st.session.ended) return;
+    const rows = CM().shownRows();
+    const session = st.session;
+    const dialog = openDialog('md', `<div class="cmd-body"><h3 class="k-dialog-title">${escapeHtml(TEXT.importFlags)}</h3>
+      <p class="cmd-sub">${escapeHtml(TEXT.flagsHelp)}</p><p data-summary></p></div>
+      <div class="kdlg-footer">
+        <button type="button" data-do="close">${escapeHtml(TEXT.cancel)}</button>
+        <button type="button" class="primary" disabled data-do="apply">${escapeHtml(TEXT.applyFlags)}</button>
+      </div>`, act => {
+        closeDialog();
+        if (act !== 'apply' || session !== S().session || S().view || session.ended) return;
+        for (const [row, decision] of changes) {
+          row.culled = decision;
+          row.culled_origin = 'manual';
+        }
+        CM().queueSave();
+        CM().render();
+        showToast(TEXT.flagsApplied(changes.length), 3000);
+      });
+    const changes = [];
+    const summary = dialog.querySelector('[data-summary]');
+    summary.textContent = TEXT.readingFlags;
+    try {
+      const result = await window.pywebview.api.read_lightroom_flags(st.root, rows.map(r => r.filename));
+      if (dlg !== dialog) return;
+      if (!result?.success) throw new Error(result?.error);
+      let picks = 0, rejects = 0;
+      for (const row of rows) {
+        const decision = result.decisions[row.filename];
+        if (decision === 'accept') picks++;
+        else if (decision === 'reject') rejects++;
+        else continue;
+        if (row.culled !== decision || row.culled_origin !== 'manual') changes.push([row, decision]);
+      }
+      summary.textContent = fill(TEXT.flagsSummary, { picks, rejects, changes: changes.length, skipped: result.skipped });
+      dialog.querySelector('[data-do="apply"]').disabled = !changes.length;
+    } catch (e) {
+      console.warn('[cull] Lightroom flag import failed', e);
+      summary.textContent = TEXT.flagsFailed;
+    }
+  }
+
   function togglePassMenu(anchor) {
     const st = S();
     if (st.el.querySelector('.cm-passmenu')) { closeMenu(); return; }
@@ -619,6 +680,12 @@
     }
     const h = document.createElement('button');
     h.type = 'button'; h.className = 'cm-pm cm-pm--link'; h.dataset.act = 'history'; h.textContent = TEXT.menuHistory;
+    if (!ses.ended && !st.view) {
+      const flags = h.cloneNode(false);
+      flags.dataset.act = 'importflags';
+      flags.textContent = TEXT.importFlags;
+      menu.appendChild(flags);
+    }
     menu.appendChild(h);
     const r = anchor.getBoundingClientRect();
     menu.style.left = `${r.left}px`;
@@ -780,6 +847,7 @@
     else if (act === 'history') { closeMenu(); openHistory(); }
     else if (act === 'tour') KestrelCullTour.start();
     else if (act === 'finish') finish();
+    else if (act === 'importflags') { closeMenu(); importFlags(); }
     else if (act === 'passmenu') togglePassMenu(a);
     else if (act === 'viewpass') viewPass(a.dataset.v);
     else if (act === 'confirmall') { CM().confirmAll(); finish(); }

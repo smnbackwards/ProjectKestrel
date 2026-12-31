@@ -302,3 +302,48 @@ eval([
         capture_output=True, text=True, timeout=30,
     )
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.skipif(not _NODE, reason="Node is required for Cull mode")
+def test_lightroom_import_requires_apply_and_preserves_unflagged():
+    script = r"""
+const assert = require('node:assert/strict');
+global.window = global;
+global.T = Object.assign(s => s, {n: n => String(n)});
+global.showToast = () => {};
+global.escapeHtml = s => s;
+let click, saves = 0;
+const apply = {};
+const dialog = {
+  addEventListener(type, listener) { if (type === 'click') click = listener; },
+  querySelector(selector) { return selector.includes('apply') ? apply : {}; },
+  showModal() {}, close() {}, remove() {}
+};
+global.document = {createElement: () => dialog, body: {appendChild() {}}};
+const rows = ['a', 'b', 'c'].map(filename => ({filename, culled:'reject', culled_origin:'auto', rating:4}));
+global.KestrelCullMode = {
+  state: {session: {}, root: 'folder'}, shownRows: () => rows,
+  queueSave() { saves++; }, render() {}
+};
+global.pywebview = {api: {read_lightroom_flags: async (root, names) => {
+  assert.deepEqual(names, ['a','b','c']);
+  return {success:true, decisions:{a:'accept', b:'reject'}, skipped:0};
+}}};
+eval(require('fs').readFileSync(process.argv[1], 'utf8'));
+async function choose(act) {
+  KestrelCullFlow.action('importflags');
+  await Promise.resolve();
+  assert.equal(apply.disabled, false);
+  click({target:{closest: () => ({dataset:{do:act}})}});
+}
+(async () => {
+  const original = JSON.stringify(rows);
+  await choose('close');
+  assert.equal(JSON.stringify(rows), original);
+  await choose('apply');
+  assert.equal(saves, 1);
+  assert.deepEqual(rows.map(r => [r.culled, r.culled_origin, r.rating]),
+    [['accept','manual',4], ['reject','manual',4], ['reject','auto',4]]);
+})();
+"""
+    subprocess.run([_NODE, "-e", script, str(ANALYZER / "js/cull-flow.js")], check=True)

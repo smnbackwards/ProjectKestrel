@@ -44,6 +44,14 @@ Cull mode goes through the folder scene by scene and asks you to accept or rejec
 
 ![Cull mode, with accepted and rejected photos in a scene](readme_imgs/cull-mode.webp)
 
+#### Cull with Lightroom Classic
+
+1. Review your RAW photos at 1:1 in Lightroom Classic. Press **P** to pick or **X** to reject. Select the reviewed photos and choose **Metadata → Save Metadata to File** (Ctrl+S or Cmd+S).
+2. In Kestrel, start or resume a pass. Open the **Pass** menu, choose **Import Lightroom flags**, review the counts and select **Apply flags**. Picks become manual accepts and rejects become manual rejects. Unflagged photos keep their Kestrel decisions. Importing does not move files or change ratings.
+3. To send metadata back, enable **Write photo metadata** and **Merge existing XMP sidecars** at Finish, or choose **Merge XMP** when prompted by Write photo metadata. Selected fields such as stars and color labels can change. Lightroom flags, captions and develop settings stay intact. To see the updates in Lightroom, save any pending edits first, then use **Metadata → Read Metadata from File**.
+
+Import reads the matching `.xmp` beside each photo in the current pass. It requires a Lightroom version that writes flags to XMP (Lightroom Classic 13.2 or later). Catalog-only flags and metadata embedded inside DNG or JPEG files are outside this workflow.
+
 ### 5. Search your library
 Search every folder by species or family, or describe the photo: "bird in flight", "heron in a marsh", "feeding from a flower". [More about smart search](https://projectkestrel.org/docs/smart-search/).
 

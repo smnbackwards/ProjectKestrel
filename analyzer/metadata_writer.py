@@ -20,6 +20,8 @@ import ntpath
 import os
 import re
 import stat
+from xml.dom import DOMException, minidom
+from xml.parsers.expat import ExpatError
 
 # XMP namespace URIs
 _KESTREL_NS = 'http://ns.projectkestrel.app/xmp/1.0/'
@@ -61,8 +63,8 @@ def _safe_sidecar_path(root: str, filename: str) -> str | None:
     name = filename.strip()
     if not name:
         return None
-    # Control chars / NUL byte — reject before any further interpretation.
-    if '\x00' in name:
+    # Reject NUL bytes and Windows alternate data stream names.
+    if '\x00' in name or ':' in name:
         return None
     # Reject absolute paths, drive letters, and UNC prefixes up front.
     if os.path.isabs(name):
@@ -113,6 +115,8 @@ def _xmp_path_under_root(root: str, image_path: str) -> str | None:
     """
     base, _ext = os.path.splitext(image_path)
     xmp_path = base + '.xmp'
+    if not os.path.lexists(xmp_path) and os.path.lexists(base + '.XMP'):
+        xmp_path = base + '.XMP'
     try:
         root_real = os.path.realpath(root)
         common = os.path.commonpath(
@@ -466,6 +470,155 @@ def _build_xmp_packet(
     return '\n'.join(lines)
 
 
+_NS_DM = 'http://ns.adobe.com/xmp/1.0/DynamicMedia/'
+_MAX_PACKET = 32 * 1024 * 1024
+
+
+def _read_packet(path):
+    with open(path, 'rb') as stream:
+        data = stream.read(_MAX_PACKET + 1)
+    if len(data) > _MAX_PACKET or b'<!DOCTYPE' in data or b'\0' in data:
+        raise ValueError('Oversized or unsupported XMP packet')
+    return minidom.parseString(data.decode('utf-8-sig'))
+
+
+def _children(node, uri, name):
+    return [child for child in node.childNodes
+            if child.namespaceURI == uri and child.localName == name]
+
+
+def _descriptions(doc):
+    graphs = doc.getElementsByTagNameNS(_NS_RDF, 'RDF')
+    if len(graphs) != 1:
+        raise ValueError('Expected one XMP RDF graph')
+    nodes = [d for d in _children(graphs[0], _NS_RDF, 'Description')
+             if not d.getAttributeNS(_NS_RDF, 'about')]
+    if not nodes:
+        raise ValueError('Missing photo description')
+    return nodes
+
+
+def _value(node):
+    return ''.join(n.data for n in node.childNodes
+                   if n.nodeType in (n.TEXT_NODE, n.CDATA_SECTION_NODE)).strip()
+
+
+def _lightroom_flag(doc):
+    values = set()
+    for desc in _descriptions(doc):
+        if desc.hasAttributeNS(_NS_DM, 'pick'):
+            values.add(desc.getAttributeNS(_NS_DM, 'pick').strip())
+        values.update(_value(n) for n in _children(desc, _NS_DM, 'pick'))
+    if not values or values == {'0'}:
+        return None
+    if values == {'1'}:
+        return 'accept'
+    if values == {'-1'}:
+        return 'reject'
+    raise ValueError('Unknown or conflicting Lightroom flags')
+
+
+def read_lightroom_flags(root, filenames):
+    decisions = {}
+    skipped = 0
+    for name in filenames:
+        image = _safe_sidecar_path(root, name)
+        path = image and _xmp_path_under_root(root, image)
+        if not path:
+            skipped += 1
+            continue
+        if not os.path.lexists(path):
+            continue
+        if not regular_file_in_root(path, root):
+            skipped += 1
+            continue
+        try:
+            with _read_packet(path) as doc:
+                decision = _lightroom_flag(doc)
+            if decision:
+                decisions[name] = decision
+        except (OSError, ValueError, ExpatError, RecursionError, DOMException):
+            # A damaged packet must not prevent reviewing the rest of the folder.
+            skipped += 1
+    return {'success': True, 'decisions': decisions, 'skipped': skipped}
+
+
+def _merge_keywords(descriptions, incoming, uri, name, fields):
+    """Keep editor keywords and refresh only enabled Kestrel keyword branches."""
+    prefixes = tuple('Kestrel|' + key.capitalize() + '|'
+                     for key in ('rating', 'species', 'family') if fields[key])
+    old = [n for d in descriptions for n in _children(d, uri, name)]
+    if len(old) > 1 or any(d.hasAttributeNS(uri, name) for d in descriptions):
+        raise ValueError('Unsupported XMP keyword representation')
+    if not old:
+        return
+    bags = _children(old[0], _NS_RDF, 'Bag')
+    if len(bags) != 1:
+        raise ValueError('Expected an RDF keyword bag')
+    bag = bags[0]
+    seen = set()
+    for item in _children(bag, _NS_RDF, 'li'):
+        value = _value(item)
+        if value.startswith(prefixes) or (fields['favorite'] and value in (FAVORITE_KEYWORD, BEST_KEYWORD)):
+            bag.removeChild(item)
+        else:
+            seen.add(value)
+    for prop in _children(incoming, uri, name):
+        for item in _children(_children(prop, _NS_RDF, 'Bag')[0], _NS_RDF, 'li'):
+            if _value(item) not in seen:
+                item.setAttribute('xmlns:rdf', _NS_RDF)
+                bag.appendChild(item)
+        incoming.removeChild(prop)
+
+
+_MERGE_MARKER = 'Kestrel merged sidecar'
+
+
+def _needs_merge(path):
+    with open(path, 'rb') as stream:
+        data = stream.read(_MAX_PACKET + 1)
+    return (len(data) > _MAX_PACKET or b'\0' in data or _MERGE_MARKER.encode() in data
+            or _NS_DM.encode() in data)
+
+
+def _merge_packet(path, packet, fields):
+    # Preserve namespace declarations, processing instructions and nested
+    # Camera Raw structures. Only top-level photo properties are ours to edit.
+    with _read_packet(path) as doc, minidom.parseString(packet) as generated:
+        descriptions = _descriptions(doc)
+        incoming = doc.importNode(_descriptions(generated)[0], True)
+        incoming.setAttribute('xmlns:rdf', _NS_RDF)
+        graph = descriptions[0].parentNode
+        owned = [(_KESTREL_NS, 'SourceFile'), (_KESTREL_NS, 'CullStatus')]
+        for key, name in [('species', 'Species'), ('family', 'Family'),
+                          ('quality', 'QualityScore'), ('favorite', 'Favorite')]:
+            if fields[key]:
+                owned.append((_KESTREL_NS, name))
+        for name in ('Rating', 'Label'):
+            if incoming.hasAttributeNS(_NS_XMP, name):
+                owned.append((_NS_XMP, name))
+        for desc in descriptions:
+            for uri, name in owned:
+                if desc.hasAttributeNS(uri, name):
+                    desc.removeAttributeNS(uri, name)
+                for node in _children(desc, uri, name):
+                    desc.removeChild(node)
+        # Leave captions to the editor, including localized alternatives.
+        for node in _children(incoming, _NS_DC, 'description'):
+            incoming.removeChild(node)
+        _merge_keywords(descriptions, incoming, _NS_DC, 'subject', fields)
+        _merge_keywords(descriptions, incoming, _NS_LR, 'hierarchicalSubject', fields)
+        for desc in descriptions:
+            if (all(a.name.startswith('xmlns') or a.name == 'rdf:about'
+                    for a in desc.attributes.values())
+                    and not any(n.nodeType != n.TEXT_NODE or n.data.strip() for n in desc.childNodes)):
+                graph.removeChild(desc)
+        graph.insertBefore(incoming, graph.firstChild)
+        if not any(n.nodeType == n.COMMENT_NODE and n.data == _MERGE_MARKER for n in graph.childNodes):
+            graph.insertBefore(doc.createComment(_MERGE_MARKER), incoming)
+        return ''.join(n.toxml() for n in doc.childNodes)
+
+
 def _is_kestrel_xmp(path: str) -> bool:
     """Return True if the XMP file at ``path`` was written by Kestrel."""
     try:
@@ -810,6 +963,7 @@ def write_xmp_metadata(
     species_hierarchy: str = 'separate',
     species_top_level: str | None = _DEFAULT_SPECIES_TOP_LEVEL,
     species_language: str = '',
+    merge_external: bool = False,
 ):
     """Write XMP sidecar files for each image, embedding star rating, culling
     label, and analysis metadata (species, family, quality score).
@@ -840,15 +994,17 @@ def write_xmp_metadata(
       - If a ``.xmp`` file already exists but was written by external
         software (Lightroom, darktable, Capture One, etc.), OR is a Kestrel
         sidecar that was edited externally after Kestrel wrote it (its
-        fingerprint no longer matches), AND ``overwrite_external`` is False,
+        fingerprint no longer matches), and neither merge nor overwrite is enabled,
         the file is skipped and its filename is added to ``skipped_conflicts``
         in the response so the caller can ask the user for confirmation.
-      - If ``overwrite_external`` is True, such conflicting files are also
-        overwritten.
+      - Merge updates selected properties and leaves other editor data intact.
+        Previously merged packets and Lightroom flag packets always use this
+        path when cleared for writing, even with explicit overwrite permission.
 
     Args:
         root_path: Path to images.
         image_data: List of dicts.
+        merge_external: Update selected fields in place, preserving editor metadata.
         overwrite_external: Whether to overwrite non-Kestrel XMPs.
         use_auto_labels: If True, write Red/Green color labels for AI-generated ('auto') culls.
                          Labels are always written for user culls ('manual' and 'verified').
@@ -955,19 +1111,37 @@ def write_xmp_metadata(
                 # carry separators if a corrupt store or future caller drifted.
                 fp_key = xmp_filename
 
-                # Safety check: if XMP already exists, only overwrite it silently
-                # when it is a Kestrel sidecar that is unchanged since we wrote it
-                # (fingerprint match). External files, or Kestrel sidecars edited
-                # externally afterward, go through the conflict path so the user's
-                # edits are never silently destroyed.
-                if os.path.exists(xmp_path):
-                    if not _safe_to_overwrite_xmp(xmp_path, fp_key, fingerprints):
-                        if not overwrite_external:
-                            skipped_conflicts.append(xmp_filename)
-                            warn(f'[metadata] write_xmp: skipping external/modified XMP {xmp_path}')
-                            continue
-                        else:
-                            info(f'[metadata] write_xmp: overwriting external/modified XMP {xmp_path} (user confirmed)')
+                merge = False
+                if os.path.lexists(xmp_path):
+                    if not regular_file_in_root(xmp_path, root_real):
+                        errors.append(f'{filename}: unsafe sidecar')
+                        continue
+                    if not (merge_external or overwrite_external or
+                            _safe_to_overwrite_xmp(xmp_path, fp_key, fingerprints)):
+                        skipped_conflicts.append(xmp_filename)
+                        continue
+                    # A mixed packet stays mixed even when our fingerprint matches.
+                    # Never replace a Lightroom flag during a later normal write.
+                    merge = merge_external or _needs_merge(xmp_path)
+
+                xmp_content = _build_xmp_packet(
+                    rating=rating,
+                    label=label,
+                    cull_status=cull_status,
+                    filename=filename,
+                    species=species,
+                    family=family,
+                    quality_score=quality_score,
+                    fields=field_flags,
+                    favorite=favorite,
+                    species_hierarchy=species_hierarchy,
+                    species_top_level=species_top_level,
+                    species_label=species_label,
+                    best=best,
+                )
+
+                if merge:
+                    xmp_content = _merge_packet(xmp_path, xmp_content, field_flags)
 
                 # Embed XMP directly into JPEG originals when requested. This
                 # merges into the file's own XMP segment (Lightroom ignores
@@ -1007,22 +1181,6 @@ def write_xmp_metadata(
                     except Exception as embed_err:
                         embed_errors.append(f'{filename}: {embed_err}')
                         warn(f'[metadata] embed_jpeg: failed for {filename}: {embed_err}')
-
-                xmp_content = _build_xmp_packet(
-                    rating=rating,
-                    label=label,
-                    cull_status=cull_status,
-                    filename=filename,
-                    species=species,
-                    family=family,
-                    quality_score=quality_score,
-                    fields=field_flags,
-                    favorite=favorite,
-                    species_hierarchy=species_hierarchy,
-                    species_top_level=species_top_level,
-                    species_label=species_label,
-                    best=best,
-                )
 
                 _write_text_atomic(xmp_path, xmp_content)
 

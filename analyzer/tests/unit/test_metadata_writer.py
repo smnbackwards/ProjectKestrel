@@ -609,3 +609,88 @@ def test_embed_dict_uses_species_label_for_keywords_only():
     )
     assert xd["Xmp.kestrel.Species"] == "Atlantic Puffin"
     assert "Kestrel|Species|北极海鹦" in xd["Xmp.dc.subject"]
+
+
+def _lightroom_packet(flag):
+    return f'''<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:dm="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+    xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    crs:Exposure2012="+0.30" xmp:Rating="5" {flag}>
+    <dc:description><rdf:Alt><rdf:li xml:lang="x-default">My caption</rdf:li></rdf:Alt></dc:description>
+    <dc:subject><rdf:Bag><rdf:li>Trip</rdf:li></rdf:Bag></dc:subject>
+    <crs:MaskGroup><rdf:Seq><rdf:li crs:Name="Bird"/></rdf:Seq></crs:MaskGroup>
+ </rdf:Description>
+</rdf:RDF></x:xmpmeta><?xpacket end="w"?>'''
+
+
+def test_lightroom_flag_import(tmp_path):
+    from metadata_writer import read_lightroom_flags
+    for name, flag in [('a.XMP', 'dm:pick="1"'), ('b.xmp', ''), ('c.xmp', 'dm:pick="0"'),
+                       ('d.xmp', 'dm:pick="2"'), ('e.xmp', '')]:
+        packet = _lightroom_packet(flag)
+        if name == 'b.xmp':
+            packet = packet.replace('</rdf:Description>', '<dm:pick>-1</dm:pick></rdf:Description>')
+        (tmp_path / name).write_text(packet)
+    (tmp_path / 'f.xmp').write_text('<broken')
+    names = [f'{n}.NEF' for n in 'abcdefg'] + ['../a.NEF']
+    assert read_lightroom_flags(str(tmp_path), names) == {
+        'success': True, 'decisions': {'a.NEF': 'accept', 'b.NEF': 'reject'}, 'skipped': 3,
+    }
+
+
+def test_lightroom_merge_survives_followup_write(tmp_path):
+    import xml.etree.ElementTree as ET
+    from metadata_writer import read_lightroom_flags
+    path = tmp_path / 'a.XMP'
+    path.write_text(_lightroom_packet('dm:pick="-1"'))
+    row = dict(filename='a.NEF', culled='accept', culled_origin='manual', rating=3, favorite=True)
+    for merge, rating in [(True, 3), (False, 4), (True, 4)]:
+        result = write_xmp_metadata(str(tmp_path), [row], merge_external=merge, fields={'rating': not merge})
+        assert result['written'] == 1, result
+        assert read_lightroom_flags(str(tmp_path), ['a.NEF'])['decisions'] == {'a.NEF': 'reject'}
+        xml = ET.parse(path)
+        assert xml.find('.//*[@{http://ns.adobe.com/camera-raw-settings/1.0/}Name="Bird"]') is not None
+        assert xml.find(f'.//*[@{{{_KESTREL_NS}}}CullStatus="accept"]') is not None
+        assert xml.find('.//*[@{http://ns.adobe.com/xap/1.0/}Label="Green"]') is not None
+        assert 'My caption' in path.read_text() and 'Trip' in path.read_text()
+        assert path.read_text().count('Kestrel|Favorite') == 1
+        assert f'xmp:Rating="{5 if rating == 3 else 4}"' in path.read_text()
+        row['rating'] = 4
+
+
+@pytest.mark.parametrize('data', ['<broken', '<!DOCTYPE x><x/>', '<unrelated/>'])
+def test_bad_merge_leaves_original_intact(tmp_path, data):
+    path = tmp_path / 'a.xmp'
+    path.write_text(data)
+    result = write_xmp_metadata(str(tmp_path), [{'filename': 'a.NEF'}], merge_external=True)
+    assert result['errors'] and not result['written']
+    assert path.read_text() == data
+
+
+def test_merge_without_flags_stays_mixed(tmp_path):
+    path = tmp_path / 'a.xmp'
+    path.write_text(_lightroom_packet('').replace('xmlns:dm="http://ns.adobe.com/xmp/1.0/DynamicMedia/"', ''))
+    for merge in [True, False, False]:
+        result = write_xmp_metadata(str(tmp_path), [{'filename': 'a.NEF'}], merge_external=merge)
+        assert result['written'] == 1, result
+        assert 'My caption' in path.read_text()
+        assert path.read_text().startswith('<?xpacket')
+        assert path.read_text().count('Kestrel merged sidecar') == 1
+
+
+def test_symlink_sidecar_not_read_or_merged(tmp_path):
+    from metadata_writer import read_lightroom_flags
+    target = tmp_path / 'original.xmp'
+    original = _lightroom_packet('dm:pick="1"')
+    target.write_text(original)
+    try:
+        (tmp_path / 'a.xmp').symlink_to(target)
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    assert read_lightroom_flags(str(tmp_path), ['a.NEF'])['skipped'] == 1
+    result = write_xmp_metadata(str(tmp_path), [{'filename': 'a.NEF'}], merge_external=True)
+    assert result['errors'] and not result['written']
+    assert target.read_text() == original
