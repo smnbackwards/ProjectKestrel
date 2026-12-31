@@ -354,8 +354,8 @@
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:2px;">
               ${fieldRow('rating', T('Star Rating'), T('xmp:Rating (0–5 stars).'))}
               ${fieldRow('label', T('Color Label'), T('xmp:Label — Green/Red for Accept/Reject.'))}
-              ${fieldRow('species', T('Species Tag'), T('kestrel:Species + species keyword.'))}
-              ${fieldRow('family', T('Family Tag'), T('kestrel:Family + family keyword.'))}
+              ${fieldRow('species', T('Species Tag'), T('Write only confirmed species to the species field and keywords.'))}
+              ${fieldRow('family', T('Family Tag'), T('Write only confirmed families to the family field and keywords.'))}
               ${fieldRow('quality', T('Quality Score'), T('kestrel:QualityScore (0–1).'))}
               ${fieldRow('favorite', T('Favorite'), T('kestrel:Favorite + Kestrel|Favorite keyword, and Kestrel|Favorite|Best for best photos.'))}
             </div>
@@ -423,13 +423,7 @@
         if (detailEl && detail) detailEl.textContent = detail;
       };
 
-      // A reviewed scene's corrected species/family replace the model's
-      // per-image prediction, exactly as they already do everywhere the app
-      // displays them. Without this the file got the original prediction
-      // written to its keywords and description while Kestrel showed the
-      // correction. See js/reviewed-tags.js.
-      // Keyed exactly as the display path keys it (js/scenes.js), so the
-      // payload and what the user sees on screen cannot disagree.
+      // Use the same scene keys as the grid when looking up confirmed tags.
       const sceneTagMap = _scenedata[folderRows[0]?.__rootPath || rootPath]?.scenes || {};
       const payload = folderRows.map(r => {
         const tags = window.KestrelReviewedTags.resolveRowTags(sceneTagMap, r);

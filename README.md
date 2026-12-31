@@ -50,7 +50,7 @@ Search every folder by species or family, or describe the photo: "bird in flight
 ![Search results for "feeding from a flower"](readme_imgs/smart-search.webp)
 
 ### 6. Edit and share
-Double-click a photo to open it in your editor. Kestrel can write your ratings as XMP metadata, which Lightroom, darktable, Capture One and other editors read. To share the outing, use [Perch](#perch).
+Double-click a photo to open it in your editor. Kestrel can write your ratings as XMP metadata, which Lightroom, darktable, Capture One and other editors read. Only confirmed species and family tags are exported. If a scene has several confirmed species or families, Kestrel exports a value only when the photo’s prediction matches one of them. To share the outing, use [Perch](#perch).
 
 ## Features
 

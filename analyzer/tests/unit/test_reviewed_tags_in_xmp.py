@@ -1,21 +1,4 @@
-"""Reviewed scene tags must reach the files the metadata writer touches.
-
-A species correction is stored on the SCENE, as
-``scenes[id].user_tags = {species, families, finalized: true}`` in
-kestrel_scenedata.json. Nothing writes it back onto the per-image ``species`` /
-``family`` columns of kestrel_database.csv. Every place the app *displays* a
-reviewed scene substitutes the reviewed tags for the model's prediction (the
-rule in ``js/scenes.js``), but both XMP payload builders read the row columns
-directly -- so a user who fixed a misidentified bird and ticked Reviewed saw
-the correction in Kestrel while their file's keywords and IPTC description
-were written with the original prediction.
-
-``js/reviewed-tags.js`` is the one resolver both builders now go through.
-
-Two layers here, matching the repo's existing approach to frontend tests
-(``tests/test_security_visualizer_js_xss.py``): source-level lints that always
-run, plus behavioural tests driven through node when a runtime is available.
-"""
+"""Both XMP export paths must limit species and family to confirmed scene tags."""
 
 from __future__ import annotations
 
@@ -91,6 +74,7 @@ _SCENES = {
     "14": {"user_tags": {"species": [], "families": [], "finalized": True}},
     # Reviewed, from older scenedata with no families field at all.
     "15": {"user_tags": {"species": ["Least Grebe"], "finalized": True}},
+    "16": {"user_tags": {"species": [], "families": ["Anatidae", "Ardeidae"], "finalized": True}},
     # Edited but not ticked Reviewed.
     "13": {"user_tags": {"species": ["Least Grebe"], "families": [], "finalized": False}},
 }
@@ -139,36 +123,44 @@ def _resolve(row):
             {"species": "Cinnamon Teal", "family": "Anatidae", "scene_count": 11},
             {"species": "Least Grebe", "family": "Podicipedidae"},
         ),
-        # Several reviewed species and the prediction is none of them: leave the
-        # prediction alone rather than guess which image got which bird.
+        # An unmatched prediction is not a confirmed tag.
         (
             {"species": "Great Egret", "family": "", "scene_count": "12"},
-            {"species": "Great Egret", "family": ""},
+            {"species": "", "family": ""},
         ),
         # Several reviewed species and the prediction is one of them: keep it.
         (
             {"species": "Cinnamon Teal", "family": "", "scene_count": "12"},
             {"species": "Cinnamon Teal", "family": ""},
         ),
-        # Not ticked Reviewed: nothing is asserted, so nothing is substituted.
+        # Draft tags and predictions are both excluded.
         (
             {"species": "Cinnamon Teal", "family": "Anatidae", "scene_count": "13"},
-            {"species": "Cinnamon Teal", "family": "Anatidae"},
+            {"species": "", "family": ""},
         ),
         # Reviewed down to no species: the display shows none, so write none.
         (
             {"species": "Cinnamon Teal", "family": "Anatidae", "scene_count": "14"},
             {"species": "", "family": ""},
         ),
-        # No families field: nothing asserted about family, prediction stands.
+        # Missing families must not reintroduce a prediction.
         (
             {"species": "Cinnamon Teal", "family": "Anatidae", "scene_count": "15"},
-            {"species": "Least Grebe", "family": "Anatidae"},
+            {"species": "Least Grebe", "family": ""},
+        ),
+        # Family confirmation works independently of species.
+        (
+            {"species": "Great Egret", "family": " ardeidae ", "scene_count": "16"},
+            {"species": "", "family": "Ardeidae"},
+        ),
+        (
+            {"species": "Least Grebe", "family": "Podicipedidae", "scene_count": "16"},
+            {"species": "", "family": ""},
         ),
         # Scene the scenedata has never heard of.
         (
             {"species": "Cinnamon Teal", "family": "Anatidae", "scene_count": "99"},
-            {"species": "Cinnamon Teal", "family": "Anatidae"},
+            {"species": "", "family": ""},
         ),
     ],
 )
@@ -200,14 +192,14 @@ _XMP_HARNESS = textwrap.dedent(
     global.header = [];
     eval(fs.readFileSync(process.argv[1], 'utf8'));
     new Function('window', fs.readFileSync(process.argv[2], 'utf8'))(global);
-    global._scenedata = { '/p': { scenes: {} } };
+    global._scenedata = { '/p': { scenes: JSON.parse(process.argv[5]) } };
     global.S = () => ({ root: '/p' });
     global.getRating = (r) => r.rating || 0;
     global.normalizeCullOrigin = (r) => r.culled_origin || '';
     eval(JSON.parse(process.argv[3]) + '\\nglobal.xmpPayload = xmpPayload;');
     const out = global.xmpPayload(JSON.parse(process.argv[4]));
     process.stdout.write(JSON.stringify(out.map(r => ({
-      filename: r.filename, favorite: r.favorite, species: r.species,
+      filename: r.filename, favorite: r.favorite, species: r.species, family: r.family,
     }))));
     """
 )
@@ -218,7 +210,7 @@ def test_cull_finish_payload_carries_the_favorite():
     """Finish writes the same favorite flag the metadata writer already honours."""
     rows = [
         {"filename": "a.jpg", "favorite": "1", "rating": 4, "quality": 0.9,
-         "species": "Least Grebe", "family": "Podicipedidae", "scene_count": "1",
+         "species": "Least Grebe", "family": "Podicipedidae", "scene_count": "11",
          "culled": "accept", "culled_origin": "manual"},
         {"filename": "b.jpg", "favorite": "", "quality": None,
          "species": "Cinnamon Teal", "family": "Anatidae", "scene_count": "9", "culled": ""},
@@ -227,11 +219,11 @@ def test_cull_finish_payload_carries_the_favorite():
     ]
     proc = subprocess.run(
         [_NODE, "-e", _XMP_HARNESS, _FAVORITES_JS, _RESOLVER,
-         json.dumps(_extract_function(_read(_CULL_FLOW_JS), "xmpPayload")), json.dumps(rows)],
+         json.dumps(_extract_function(_read(_CULL_FLOW_JS), "xmpPayload")), json.dumps(rows), json.dumps(_SCENES)],
         capture_output=True, text=True, check=True,
     )
     assert json.loads(proc.stdout) == [
-        {"filename": "a.jpg", "favorite": True, "species": "Least Grebe"},
-        {"filename": "b.jpg", "favorite": False, "species": "Cinnamon Teal"},
-        {"filename": "c.jpg", "favorite": True, "species": ""},
+        {"filename": "a.jpg", "favorite": True, "species": "Least Grebe", "family": "Podicipedidae"},
+        {"filename": "b.jpg", "favorite": False, "species": "", "family": ""},
+        {"filename": "c.jpg", "favorite": True, "species": "", "family": ""},
     ]

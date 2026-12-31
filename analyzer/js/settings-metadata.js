@@ -15,8 +15,8 @@
   const FIELD_DEFS = [
     ['rating', T('Star Rating'), T('xmp:Rating (0–5 stars).')],
     ['label', T('Color Label'), T('xmp:Label — Green/Red for Accept/Reject.')],
-    ['species', T('Species Tag'), T('kestrel:Species + species keyword.')],
-    ['family', T('Family Tag'), T('kestrel:Family + family keyword.')],
+    ['species', T('Species Tag'), T('Write only confirmed species to the species field and keywords.')],
+    ['family', T('Family Tag'), T('Write only confirmed families to the family field and keywords.')],
     ['quality', T('Quality Score'), T('kestrel:QualityScore (0–1).')],
     ['favorite', T('Favorite'), T('kestrel:Favorite + Kestrel|Favorite keyword, and Kestrel|Favorite|Best for best photos.')],
   ];
